@@ -3211,7 +3211,7 @@ function buildVertexPickPoints(THREE, selectorRuntime) {
   return points;
 }
 
-function syncSelectorPickGroups(runtime, selectorRuntime, modelOffset = null) {
+function syncSelectorPickGroups(runtime, selectorRuntime, modelOffset = null, pickableVertices = []) {
   if (!runtime?.THREE || !runtime?.facePickGroup || !runtime?.edgePickGroup || !runtime?.vertexPickGroup) {
     return;
   }
@@ -3237,7 +3237,7 @@ function syncSelectorPickGroups(runtime, selectorRuntime, modelOffset = null) {
     runtime.edgePickObjects = [edgePickLines];
   }
 
-  const vertexPickPoints = buildVertexPickPoints(runtime.THREE, selectorRuntime);
+  const vertexPickPoints = buildVertexPickPoints(runtime.THREE, selectorRuntime, pickableVertices);
   if (vertexPickPoints) {
     runtime.vertexPickPoints = vertexPickPoints;
     runtime.vertexPickGroup.add(vertexPickPoints);
@@ -3413,26 +3413,61 @@ function buildFaceBoundaryLinePositions(selectorRuntime, reference) {
 function buildVertexMarkerMesh(runtime, THREE, reference, {
   color,
   opacity,
-  renderOrder = 27
+  renderOrder = 27,
+  radiusScale = 1,
+  depthTest = true
 } = {}) {
   const center = Array.isArray(reference?.pickData?.center) ? reference.pickData.center : null;
   if (!center || center.length < 3) {
     return null;
   }
-  const radius = Math.max(Number(runtime?.modelRadius || 1) * 0.0045, 0.2);
-  const geometry = new THREE.SphereGeometry(radius, 16, 16);
-  const material = new THREE.MeshBasicMaterial({
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array([
+    Number(center[0]),
+    Number(center[1]),
+    Number(center[2])
+  ]), 3));
+  const material = new THREE.PointsMaterial({
     color,
     transparent: true,
     opacity,
-    depthTest: true,
+    size: Math.max(3, 5.5 * Math.max(Number(radiusScale) || 1, 0.2)),
+    sizeAttenuation: false,
+    depthTest,
     depthWrite: false,
     toneMapped: false,
   });
-  const mesh = new THREE.Mesh(geometry, material);
-  mesh.position.set(center[0], center[1], center[2]);
+  const mesh = new THREE.Points(geometry, material);
   mesh.renderOrder = renderOrder;
   return mesh;
+}
+
+function buildMeasurementLineMesh(THREE, start, end, {
+  color,
+  opacity = 1,
+  renderOrder = 80,
+  depthTest = false
+} = {}) {
+  if (!isFinitePoint3(start) || !isFinitePoint3(end)) {
+    return null;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array([
+    Number(start[0]), Number(start[1]), Number(start[2]),
+    Number(end[0]), Number(end[1]), Number(end[2])
+  ]), 3));
+  const material = new THREE.LineBasicMaterial({
+    color,
+    transparent: true,
+    opacity,
+    depthTest,
+    depthWrite: false,
+    toneMapped: false
+  });
+  const line = new THREE.LineSegments(geometry, material);
+  line.renderOrder = renderOrder;
+  line.frustumCulled = false;
+  return line;
 }
 
 function subtract(a, b) {
@@ -4869,10 +4904,9 @@ const CadExplorer = forwardRef(function CadExplorer({
       : (Array.isArray(pickableVertices) ? pickableVertices : [])
   ), [focusedPartIdSet, pickableVertices]);
   const pickableReferenceMap = useMemo(() => {
-    if (selectorRuntime?.referenceMap instanceof Map) {
-      return selectorRuntime.referenceMap;
-    }
-    const map = new Map();
+    const map = selectorRuntime?.referenceMap instanceof Map
+      ? new Map(selectorRuntime.referenceMap)
+      : new Map();
     for (const reference of [...filteredPickableFaces, ...filteredPickableEdges, ...filteredPickableVertices]) {
       const referenceId = String(reference?.id || "").trim();
       if (!referenceId) {
@@ -5871,7 +5905,7 @@ const CadExplorer = forwardRef(function CadExplorer({
     facePickGroup.updateMatrixWorld(true);
     edgePickGroup.updateMatrixWorld(true);
     vertexPickGroup.updateMatrixWorld(true);
-    syncSelectorPickGroups(runtime, selectorRuntimeRef.current, modelOffset);
+    syncSelectorPickGroups(runtime, selectorRuntimeRef.current, modelOffset, filteredPickableVertices);
 
     const currentPartVisualState = partVisualStateRef.current;
     applyPartVisualState(THREE, displayRecords, shouldRenderParts
@@ -5941,6 +5975,7 @@ const CadExplorer = forwardRef(function CadExplorer({
     pickMode,
     renderPartsIndividually,
     pickableParts,
+    filteredPickableVertices,
     normalizedSceneScaleMode,
     resolvedFloorMode,
     explorerTheme,
@@ -6130,8 +6165,8 @@ const CadExplorer = forwardRef(function CadExplorer({
     }
 
     syncDisplayMeshFaceIds(runtime, meshData, selectorRuntime);
-    syncSelectorPickGroups(runtime, selectorRuntime, modelTransformRef.current.offset);
-  }, [meshData, modelKey, selectorRuntime, explorerReadyTick]);
+    syncSelectorPickGroups(runtime, selectorRuntime, modelTransformRef.current.offset, filteredPickableVertices);
+  }, [meshData, modelKey, selectorRuntime, filteredPickableVertices, explorerReadyTick]);
 
   useEffect(() => {
     const runtime = runtimeRef.current;
@@ -6349,6 +6384,43 @@ const CadExplorer = forwardRef(function CadExplorer({
     const normalizedHoveredReferenceId = String(hoveredReferenceId || "").trim();
     if (normalizedHoveredReferenceId && !seenReferenceIds.has(normalizedHoveredReferenceId)) {
       orderedReferenceIds.push(normalizedHoveredReferenceId);
+      seenReferenceIds.add(normalizedHoveredReferenceId);
+    }
+
+    const selectedTopologyReferences = (Array.isArray(selectedReferenceIds) ? selectedReferenceIds : [])
+      .map((referenceId) => pickableReferenceMap.get(String(referenceId || "").trim()) || selectorRuntime?.referenceMap?.get(String(referenceId || "").trim()) || null)
+      .filter(Boolean);
+    if (
+      selectedTopologyReferences.length === 2 &&
+      selectedTopologyReferences.some((reference) => String(reference?.selectorType || "").trim() === "vertex")
+    ) {
+      const firstCenter = selectedTopologyReferences[0]?.pickData?.center;
+      const secondCenter = selectedTopologyReferences[1]?.pickData?.center;
+      if (isFinitePoint3(firstCenter) && isFinitePoint3(secondCenter)) {
+        const measurementLineFallback = buildMeasurementLineMesh(THREE, firstCenter, secondCenter, {
+          color: SURFACE_LINE_COLOR,
+          opacity: 1,
+          renderOrder: 80,
+          depthTest: false
+        });
+        if (measurementLineFallback) {
+          highlightGroup.add(measurementLineFallback);
+        }
+        const measurementLine = createScreenSpaceLineSegments(runtime, [
+          Number(firstCenter[0]), Number(firstCenter[1]), Number(firstCenter[2]),
+          Number(secondCenter[0]), Number(secondCenter[1]), Number(secondCenter[2])
+        ], {
+          color: SURFACE_LINE_COLOR,
+          opacity: 0.98,
+          lineWidth: Math.max(baseEdgeThickness * 2, 2),
+          renderOrder: 81,
+          depthTest: false,
+          depthWrite: false
+        });
+        if (measurementLine) {
+          highlightGroup.add(measurementLine);
+        }
+      }
     }
 
     for (const referenceId of orderedReferenceIds) {
@@ -6364,8 +6436,10 @@ const CadExplorer = forwardRef(function CadExplorer({
       const isHovered = referenceId === normalizedHoveredReferenceId;
       if (selectorType === "vertex") {
         const marker = buildVertexMarkerMesh(runtime, THREE, topologyReference, {
-          color: REFERENCE_CORNER_COLOR,
+          color: isHovered ? REFERENCE_HOVER_COLOR : REFERENCE_SELECTED_COLOR,
           opacity: isHovered ? 0.96 : 0.88,
+          radiusScale: isHovered ? 1.05 : 0.85,
+          depthTest: false
         });
         if (marker) {
           highlightGroup.add(marker);
@@ -6423,7 +6497,7 @@ const CadExplorer = forwardRef(function CadExplorer({
       clearOverlayGroup(runtime, highlightGroup);
       clearOverlayGroup(runtime, faceFillGroup);
     };
-  }, [hoveredReferenceId, pickableReferenceMap, selectedReferenceIds, selectorRuntime, explorerReadyTick, explorerTheme, normalizedLookSettings.edges]);
+  }, [filteredPickableVertices, hoveredReferenceId, pickableReferenceMap, selectedReferenceIds, selectorRuntime, explorerReadyTick, explorerTheme, normalizedLookSettings.edges]);
 
   useExplorerDrawingOverlay({
     drawingCanvasRef,
